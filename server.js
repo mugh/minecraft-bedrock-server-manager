@@ -191,6 +191,12 @@ async function getCachedServerInfo(serverId) {
     }
   }
 
+  // Docker healthcheck result (healthy / unhealthy / starting / none) and the configured mode
+  let healthMode = 'auto';
+  try {
+    healthMode = normalizeHealthcheck(metadata.healthcheck).mode;
+  } catch (err) {}
+
   const serverData = {
     id: serverId,
     name: metadata.name || info.Name.replace('/', ''),
@@ -200,6 +206,8 @@ async function getCachedServerInfo(serverId) {
     players: playerCount,
     maxPlayers: maxPlayers,
     transport: transport,
+    health: info.State.Health?.Status || 'none',
+    healthMode: healthMode,
     uptime: info.State.Running ? formatUptime(info.State.StartedAt) : '0h 0m',
     memory: formatBytes(info.HostConfig.Memory || 0),
     cpu: '0%',
@@ -326,6 +334,29 @@ app.options('*', (req, res) => {
 app.use(express.json({ limit: '50mb' })); // Increase JSON payload limit
 app.use(express.urlencoded({ limit: '50mb', extended: true })); // Handle URL-encoded data
 
+// Serve index.html with the healthcheck UI script injected (keeps the large index.html untouched).
+// Must be registered before express.static, which would otherwise serve index.html as-is.
+const HEALTHCHECK_UI_TAG = '<script src="/healthcheck-ui.js"></script>';
+let indexHtmlCache = null;
+app.get(['/', '/index.html'], async (req, res, next) => {
+  try {
+    let html = indexHtmlCache;
+    if (!html) {
+      html = await fs.readFile(path.join(__dirname, 'public', 'index.html'), 'utf8');
+      if (!html.includes('/healthcheck-ui.js')) {
+        const at = html.lastIndexOf('</body>');
+        html = at >= 0
+          ? html.slice(0, at) + HEALTHCHECK_UI_TAG + '\n' + html.slice(at)
+          : html + HEALTHCHECK_UI_TAG;
+      }
+      if (process.env.NODE_ENV === 'production') indexHtmlCache = html;
+    }
+    res.type('html').send(html);
+  } catch (err) {
+    next();
+  }
+});
+
 // Serve static files from public directory
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -422,6 +453,111 @@ async function getUdpStart(serverId, metadata) {
   return start;
 }
 
+// ==================== HEALTHCHECK ====================
+// The itzg image ships a HEALTHCHECK that pings the server over RakNet (UDP) with mc-monitor.
+// With NetherNet the game port only answers HTTP signalling on TCP, so that check fails and Docker
+// reports a perfectly working server as "unhealthy" (issue #23). mc-monitor cannot read the
+// NetherNet endpoint either (it replies 200 with an empty body), so the default check below
+// probes the HTTP endpoint with curl and falls back to mc-monitor for RakNet.
+// The image is used as is: the healthcheck is set on the container at creation time.
+//
+// Settings live in metadata.json under "healthcheck":
+//   { mode: 'auto' | 'custom' | 'disabled', test, interval, timeout, retries, startPeriod }  (times in seconds)
+const HEALTHCHECK_MODES = ['auto', 'custom', 'disabled'];
+const HEALTHCHECK_DEFAULTS = { interval: 30, timeout: 10, retries: 3, startPeriod: 120 };
+const HEALTHCHECK_LIMITS = {
+  interval: [5, 3600],
+  timeout: [1, 600],
+  retries: [1, 20],
+  startPeriod: [0, 3600]
+};
+const HEALTHCHECK_TEST_MAX = 1000;
+// Runs through the container's /bin/sh, so $SERVER_PORT is expanded inside the container
+const AUTO_HEALTHCHECK_TEST =
+  'curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:${SERVER_PORT:-19132}/v1/join" || ' +
+  'mc-monitor status-bedrock --host 127.0.0.1 --port "${SERVER_PORT:-19132}"';
+
+// Validate and complete healthcheck settings. `base` holds the saved values that `input` overrides.
+// Throws an Error with a user-facing message when something is invalid.
+function normalizeHealthcheck(input, base = {}) {
+  const src = { ...(base || {}), ...(input || {}) };
+  const mode = src.mode === undefined || src.mode === null ? 'auto' : String(src.mode).trim().toLowerCase();
+  if (!HEALTHCHECK_MODES.includes(mode)) {
+    throw new Error('Healthcheck mode must be "auto", "custom" or "disabled"');
+  }
+
+  const out = { mode };
+  for (const key of Object.keys(HEALTHCHECK_DEFAULTS)) {
+    const raw = src[key];
+    const value = raw === undefined || raw === null || raw === '' ? HEALTHCHECK_DEFAULTS[key] : Number(raw);
+    const [min, max] = HEALTHCHECK_LIMITS[key];
+    // a disabled healthcheck ignores timings, so stale values never block it
+    if (mode !== 'disabled' && (!Number.isInteger(value) || value < min || value > max)) {
+      throw new Error(`${key} must be an integer between ${min} and ${max}`);
+    }
+    out[key] = mode === 'disabled' && (!Number.isInteger(value) || value < min || value > max)
+      ? HEALTHCHECK_DEFAULTS[key]
+      : value;
+  }
+  if (mode !== 'disabled' && out.timeout >= out.interval) {
+    throw new Error('timeout must be smaller than interval');
+  }
+
+  const test = typeof src.test === 'string' ? src.test.trim() : '';
+  if (mode === 'custom') {
+    if (!test) throw new Error('A command is required for custom mode');
+    if (test.length > HEALTHCHECK_TEST_MAX) {
+      throw new Error(`Command must be at most ${HEALTHCHECK_TEST_MAX} characters`);
+    }
+    if (test.includes('\0')) throw new Error('Command contains invalid characters');
+    out.test = test;
+  } else if (test && test.length <= HEALTHCHECK_TEST_MAX && !test.includes('\0')) {
+    out.test = test;   // keep the last custom command so switching modes does not lose it
+  }
+  return out;
+}
+
+// Docker "Healthcheck" container option for the given settings (durations in nanoseconds)
+function buildHealthcheckConfig(hc) {
+  if (hc.mode === 'disabled') return { Test: ['NONE'] };
+  return {
+    Test: ['CMD-SHELL', hc.mode === 'custom' ? hc.test : AUTO_HEALTHCHECK_TEST],
+    Interval: hc.interval * 1e9,
+    Timeout: hc.timeout * 1e9,
+    Retries: hc.retries,
+    StartPeriod: hc.startPeriod * 1e9
+  };
+}
+
+// Saved settings of a server (auto with defaults when nothing valid is saved)
+function readSavedHealthcheck(serverId) {
+  try {
+    const meta = fs.readJsonSync(path.join(getServerPath(serverId), 'metadata.json'));
+    return normalizeHealthcheck(meta.healthcheck);
+  } catch (e) {
+    return normalizeHealthcheck({});
+  }
+}
+
+// Does the healthcheck configured on a running container (inspect Config.Healthcheck) match the wanted one?
+function healthcheckMatches(actual, desired) {
+  const wantsNone = desired.Test[0] === 'NONE';
+  if (!actual || !Array.isArray(actual.Test)) return wantsNone;
+  if (wantsNone) return actual.Test[0] === 'NONE';
+  return actual.Test.join('\u0000') === desired.Test.join('\u0000') &&
+    actual.Interval === desired.Interval &&
+    actual.Timeout === desired.Timeout &&
+    actual.Retries === desired.Retries &&
+    actual.StartPeriod === desired.StartPeriod;
+}
+
+// Output of the most recent healthcheck run
+function lastHealthOutput(info) {
+  const log = info.State?.Health?.Log;
+  return log && log.length ? (log[log.length - 1].Output || '') : '';
+}
+// ==================== END HEALTHCHECK ====================
+
 // Single place for the container configuration (replaces 7 duplicated createContainer blocks)
 function buildContainerConfig({ serverId, name, version, memory, gamePort, udpStart, hostServerPath }) {
   const PortBindings = {
@@ -447,6 +583,9 @@ function buildContainerConfig({ serverId, name, version, memory, gamePort, udpSt
       'SERVER_NAME=' + name
     ],
     ExposedPorts,
+    // Replaces the image's RakNet-only healthcheck (read from metadata.json, so every
+    // create/recreate path in this file picks it up)
+    Healthcheck: buildHealthcheckConfig(readSavedHealthcheck(serverId)),
     HostConfig: {
       Binds: [`${hostServerPath}:/data`],
       PortBindings,
@@ -1587,6 +1726,122 @@ app.put('/api/servers/:id/port', async (req, res) => {
     });
   } catch (err) {
     console.error('Error updating server port:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/servers/:id/healthcheck - Saved healthcheck settings + what the container actually runs
+app.get('/api/servers/:id/healthcheck', async (req, res) => {
+  try {
+    const serverId = req.params.id;
+    if (!await fs.pathExists(getServerPath(serverId))) {
+      return res.status(404).json({ error: 'Server not found' });
+    }
+    const container = await getContainer(serverId);
+    if (!container) {
+      return res.status(404).json({ error: 'Container not found' });
+    }
+
+    const info = await container.inspect();
+    const saved = readSavedHealthcheck(serverId);
+    const desired = buildHealthcheckConfig(saved);
+
+    res.json({
+      ...saved,
+      test: saved.test || '',
+      defaultTest: AUTO_HEALTHCHECK_TEST,
+      defaults: HEALTHCHECK_DEFAULTS,
+      limits: HEALTHCHECK_LIMITS,
+      health: info.State?.Health?.Status || 'none',
+      lastOutput: lastHealthOutput(info),
+      // true when the running container still has a different healthcheck (e.g. the image default)
+      outdated: !healthcheckMatches(info.Config?.Healthcheck, desired)
+    });
+  } catch (err) {
+    console.error('Error reading healthcheck:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/servers/:id/healthcheck - Save healthcheck settings and recreate the container.
+// Docker cannot change a healthcheck on an existing container. Omitted fields keep their saved value,
+// so an empty body re-applies the saved settings (also fixes containers created before this feature).
+app.put('/api/servers/:id/healthcheck', async (req, res) => {
+  try {
+    const serverId = req.params.id;
+    const serverPath = getServerPath(serverId);
+    const metadataPath = path.join(serverPath, 'metadata.json');
+
+    if (!await fs.pathExists(serverPath)) {
+      return res.status(404).json({ error: 'Server not found' });
+    }
+    const container = await getContainer(serverId);
+    if (!container) {
+      return res.status(404).json({ error: 'Container not found' });
+    }
+
+    let metadata = {};
+    if (await fs.pathExists(metadataPath)) {
+      metadata = await fs.readJson(metadataPath);
+    }
+
+    let savedBase = {};
+    try { savedBase = normalizeHealthcheck(metadata.healthcheck); } catch (e) {}
+    let healthcheck;
+    try {
+      healthcheck = normalizeHealthcheck(req.body, savedBase);
+    } catch (validationErr) {
+      return res.status(400).json({ error: validationErr.message });
+    }
+
+    const containerInfo = await container.inspect();
+    const wasRunning = !!containerInfo.State?.Running;
+
+    // Save first so buildContainerConfig picks the new settings up
+    metadata.healthcheck = healthcheck;
+    metadata.updatedAt = new Date().toISOString();
+    await fs.writeJson(metadataPath, metadata, { spaces: 2 });
+    invalidateFileCache(metadataPath);
+
+    if (wasRunning) {
+      await container.stop();
+    }
+    await container.remove();
+
+    // Keep port, memory, name and version exactly as they were
+    const gamePort = containerInfo.HostConfig?.PortBindings?.['19132/udp']?.[0]?.HostPort || await findAvailablePort(19132);
+    const memory = metadata.memory || containerInfo.HostConfig?.Memory || 2 * 1024 * 1024 * 1024;
+    const hostServerPath = path.join(await getHostDataPath(), serverId);
+
+    const newContainer = await docker.createContainer(buildContainerConfig({
+      serverId,
+      name: metadata.name || serverId,
+      version: metadata.version || 'LATEST',
+      memory,
+      gamePort,
+      udpStart: await getUdpStart(serverId, metadata),
+      hostServerPath
+    }));
+
+    if (wasRunning) {
+      await newContainer.start();
+    }
+
+    metadata.containerName = (await newContainer.inspect()).Name.replace('/', '');
+    await fs.writeJson(metadataPath, metadata, { spaces: 2 });
+    invalidateFileCache(metadataPath);
+    invalidateServerCache(serverId);
+
+    setTimeout(() => broadcastServerUpdate(serverId), wasRunning ? 3000 : 1000);
+
+    res.json({
+      message: 'Healthcheck updated',
+      mode: healthcheck.mode,
+      healthcheck,
+      restarted: wasRunning
+    });
+  } catch (err) {
+    console.error('Error updating healthcheck:', err);
     res.status(500).json({ error: err.message });
   }
 });
