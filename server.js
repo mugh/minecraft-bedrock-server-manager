@@ -556,6 +556,47 @@ function lastHealthOutput(info) {
   const log = info.State?.Health?.Log;
   return log && log.length ? (log[log.length - 1].Output || '') : '';
 }
+
+// Docker flips a container's health on its own (starting -> healthy / unhealthy), so nothing in this
+// app would refresh the UI. Listen to Docker's event stream and push the change through the existing
+// websocket ('servers-update') instead of waiting for polling or a page refresh.
+let healthWatcherRetry = null;
+function watchHealthEvents() {
+  const retry = () => {
+    if (healthWatcherRetry) return;
+    healthWatcherRetry = setTimeout(() => {
+      healthWatcherRetry = null;
+      watchHealthEvents();
+    }, 5000);
+  };
+
+  docker.getEvents({ filters: { type: ['container'], event: ['health_status'] } }, (err, stream) => {
+    if (err || !stream) {
+      console.warn('Docker health events unavailable:', err ? err.message : 'no stream');
+      return retry();
+    }
+    let buffer = '';
+    stream.on('data', (chunk) => {
+      buffer += chunk.toString();
+      let newline;
+      while ((newline = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        try {
+          const event = JSON.parse(line);
+          const serverId = event.Actor?.Attributes?.['server-id'];
+          invalidateServerCache(serverId || null);   // drop the cached (stale) health
+          broadcastServerUpdate();
+        } catch (e) {
+          // ignore malformed event lines
+        }
+      }
+    });
+    stream.on('error', retry);
+    stream.on('end', retry);
+  });
+}
 // ==================== END HEALTHCHECK ====================
 
 // Single place for the container configuration (replaces 7 duplicated createContainer blocks)
@@ -3976,4 +4017,5 @@ server.listen(PORT, async () => {
   console.log(`NetherNet public IP: ${startupIp || '[NOT SET - set it with the Public IP button in the UI so clients outside the Docker network can connect]'}`);
   console.log(`Temp directory: ./temp/`);
   console.log(`WebSocket server ready for real-time updates`);
+  watchHealthEvents();   // push Docker health changes through the websocket
 });
